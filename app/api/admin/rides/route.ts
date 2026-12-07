@@ -2,8 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { connectDB } from "@/lib/db";
 import { Ride } from "@/lib/models/Ride";
 import { User } from "@/lib/models/User";
+import { Booking } from "@/lib/models/Booking";
 import { requireAuth } from "@/lib/auth";
 import { z } from "zod";
+import { parseIntParam } from "@/lib/utils/regex";
+import { cancelAllBookingsForRide, completeBookingsForRide } from "@/lib/rideActions";
 
 async function checkAdminAccess(request: NextRequest) {
   const authUser = await requireAuth(request);
@@ -34,8 +37,8 @@ export async function GET(request: NextRequest) {
 
     const searchParams = request.nextUrl.searchParams;
     const status = searchParams.get("status");
-    const page = parseInt(searchParams.get("page") || "1");
-    const limit = parseInt(searchParams.get("limit") || "20");
+    const page = parseIntParam(searchParams.get("page"), 1, 1, 100000);
+    const limit = parseIntParam(searchParams.get("limit"), 20, 1, 100);
 
     const query: any = {};
 
@@ -95,10 +98,17 @@ export async function PUT(
 
     const ride = await Ride.findByIdAndUpdate(rideId, data, {
       new: true,
+      runValidators: true,
     }).populate("driverId", "firstName lastName email");
 
     if (!ride) {
       return NextResponse.json({ error: "Ride not found" }, { status: 404 });
+    }
+
+    if (data.status === "cancelled") {
+      await cancelAllBookingsForRide(rideId);
+    } else if (data.status === "completed") {
+      await completeBookingsForRide(rideId);
     }
 
     return NextResponse.json(
@@ -144,6 +154,9 @@ export async function DELETE(
     if (!ride) {
       return NextResponse.json({ error: "Ride not found" }, { status: 404 });
     }
+
+    // Don't leave orphaned bookings behind
+    await Booking.deleteMany({ rideId });
 
     return NextResponse.json(
       {

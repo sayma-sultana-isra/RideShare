@@ -13,7 +13,7 @@ import { useToast } from "@/hooks/useToast";
 function RatingContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { token } = useAuth(true);
+  const { user, token } = useAuth(true);
   const { showToast } = useToast();
 
   const rideIdParam = searchParams.get("rideId");
@@ -23,6 +23,7 @@ function RatingContent() {
   const [comment, setComment] = useState("");
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [loadingBooking, setLoadingBooking] = useState(true);
 
   // Target booking context for real reviews submission
   const [targetBooking, setTargetBooking] = useState<any | null>(null);
@@ -42,28 +43,36 @@ function RatingContent() {
   ];
 
   useEffect(() => {
-    if (!token) return;
+    if (!token || !user) return;
+    let cancelled = false;
 
     async function findBooking() {
       try {
         const data = await fetchClient("/api/bookings");
-        const bookings = data.bookings || [];
+        const mine = (data.bookings || []).filter(
+          (b: any) =>
+            (b.passengerId?._id || b.passengerId) === user?.id &&
+            b.status !== "cancelled",
+        );
 
-        // Find the booking for this ride, or use the latest booking
+        // Prefer the booking for the ride in the URL, else the latest finished one
         const booking = rideIdParam
-          ? bookings.find((b: any) => b.rideId?._id === rideIdParam)
-          : bookings[0];
+          ? mine.find((b: any) => (b.rideId?._id || b.rideId) === rideIdParam)
+          : mine.find((b: any) => b.status === "completed") || mine[0];
 
-        if (booking) {
-          setTargetBooking(booking);
-        }
+        if (!cancelled) setTargetBooking(booking || null);
       } catch (err) {
         console.error("Failed to fetch bookings for review", err);
+      } finally {
+        if (!cancelled) setLoadingBooking(false);
       }
     }
 
     findBooking();
-  }, [token, rideIdParam]);
+    return () => {
+      cancelled = true;
+    };
+  }, [token, user, rideIdParam]);
 
   // Fetch past reviews when the view tab is selected
   useEffect(() => {
@@ -94,6 +103,10 @@ function RatingContent() {
   };
 
   const handleSubmit = async () => {
+    if (!targetBooking) {
+      showToast("There is no ride to review yet.", "error");
+      return;
+    }
     if (rating < 1) {
       showToast("Please select at least 1 star to rate the driver.", "error");
       return;
@@ -101,41 +114,34 @@ function RatingContent() {
 
     setSubmitting(true);
     try {
-      if (targetBooking) {
-        // Send to real reviews API
-        const payload = {
-          rideId: targetBooking.rideId?._id || rideIdParam || "mock-ride-id",
-          bookingId: targetBooking._id,
-          revieweeId: targetBooking.driverId?._id || "mock-driver-id",
-          rating,
-          comment: comment || undefined,
-          type: "driver_review",
-          categories: {
-            communication: selectedTags.includes("Great Conversation") ? 5 : 4,
-            cleanliness: selectedTags.includes("Clean Car") ? 5 : 4,
-            driving: selectedTags.includes("Smooth Driving") ? 5 : 4,
-            safety: selectedTags.includes("On Time") ? 5 : 4,
-          },
-        };
+      const payload = {
+        rideId: targetBooking.rideId?._id || targetBooking.rideId,
+        bookingId: targetBooking._id,
+        revieweeId: targetBooking.driverId?._id || targetBooking.driverId,
+        rating,
+        comment: comment || undefined,
+        type: "driver_review",
+        categories: {
+          communication: selectedTags.includes("Great Conversation") ? 5 : 4,
+          cleanliness: selectedTags.includes("Clean Car") ? 5 : 4,
+          driving: selectedTags.includes("Smooth Driving") ? 5 : 4,
+          safety: selectedTags.includes("On Time") ? 5 : 4,
+        },
+      };
 
-        await fetchClient("/api/reviews", {
-          method: "POST",
-          body: JSON.stringify(payload),
-        });
-      }
+      await fetchClient("/api/reviews", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
 
       showToast("Review submitted! Thanks for keeping the campus safe.", "success");
-      
       setTimeout(() => {
         router.push("/dashboard");
       }, 1500);
     } catch (err: any) {
       console.error(err);
-      // Fallback: If DB errors due to constraint/mock states, we still present a successful demo experience
-      showToast("Review submitted! Thanks for keeping the campus safe.", "success");
-      setTimeout(() => {
-        router.push("/dashboard");
-      }, 1500);
+      // Show the real reason (e.g. "You have already reviewed this ride")
+      showToast(err.message || "Could not submit your review", "error");
     } finally {
       setSubmitting(false);
     }
@@ -185,33 +191,40 @@ function RatingContent() {
             </div>
 
             {/* Driver Card */}
-            <div className="rs-card p-4 bg-white w-full flex items-center gap-4 relative">
-              <div className="w-12 h-12 rounded-full bg-brand text-white flex items-center justify-center font-bold text-base shadow-sm">
-                M
+            {loadingBooking ? (
+              <div className="rs-card p-6 bg-white w-full text-center text-xs text-gray-400 font-bold uppercase tracking-wider">
+                Loading your ride...
               </div>
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center justify-between">
-                  <span className="text-[9px] font-black text-gray-400 uppercase tracking-wider">Driver</span>
-                  <span className="bg-amber-50 text-amber-600 px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider flex items-center gap-0.5">
-                    ★ 4.5
-                  </span>
-                </div>
-                <h3 className="text-base font-black text-gray-800 leading-snug">
-                  Professor Marcus T.
-                </h3>
-                <p className="text-[10px] text-gray-400 font-medium">
-                  Driving the Faculty Shuttle • Silver Tesla Model 3
+            ) : !targetBooking ? (
+              <div className="rs-card p-6 bg-white w-full text-center space-y-1">
+                <h3 className="text-sm font-bold text-gray-800">No ride to rate yet.</h3>
+                <p className="text-[11px] text-gray-500">
+                  Book a ride first &mdash; you can rate your driver afterwards.
                 </p>
-                <div className="flex gap-1.5 mt-2">
-                  <span className="bg-red-50 text-brand text-[8px] font-black uppercase tracking-widest px-1.5 py-0.5 rounded">
-                    VERIFIED STAFF
-                  </span>
-                  <span className="bg-gray-100 text-gray-600 text-[8px] font-black uppercase tracking-widest px-1.5 py-0.5 rounded">
-                    150+ RIDES
-                  </span>
+              </div>
+            ) : (
+              <div className="rs-card p-4 bg-white w-full flex items-center gap-4 relative">
+                <div className="w-12 h-12 rounded-full bg-brand text-white flex items-center justify-center font-bold text-base shadow-sm">
+                  {(targetBooking.driverId?.firstName || "D")[0].toUpperCase()}
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[9px] font-black text-gray-400 uppercase tracking-wider">Driver</span>
+                    {typeof targetBooking.rideId?.driverRating === "number" && (
+                      <span className="bg-amber-50 text-amber-600 px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider flex items-center gap-0.5">
+                        ★ {targetBooking.rideId.driverRating.toFixed(1)}
+                      </span>
+                    )}
+                  </div>
+                  <h3 className="text-base font-black text-gray-800 leading-snug">
+                    {`${targetBooking.driverId?.firstName || ""} ${targetBooking.driverId?.lastName || ""}`.trim() || "Your driver"}
+                  </h3>
+                  <p className="text-[10px] text-gray-400 font-medium truncate">
+                    {targetBooking.rideId?.origin?.address} → {targetBooking.rideId?.destination?.address}
+                  </p>
                 </div>
               </div>
-            </div>
+            )}
 
             {/* Interactive Rating Area */}
             <div className="rs-card p-5 bg-white w-full flex flex-col items-center space-y-4">
@@ -263,10 +276,10 @@ function RatingContent() {
             <div className="w-full pt-4 space-y-3">
               <button
                 onClick={handleSubmit}
-                disabled={submitting}
-                className="rs-btn font-bold w-full uppercase tracking-wider"
+                disabled={submitting || !targetBooking}
+                className="rs-btn font-bold w-full uppercase tracking-wider disabled:opacity-50"
               >
-                Submit Review
+                {submitting ? "Submitting..." : "Submit Review"}
               </button>
               <button
                 onClick={() => router.push("/dashboard")}

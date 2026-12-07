@@ -3,13 +3,14 @@ import { connectDB } from "@/lib/db";
 import { User } from "@/lib/models/User";
 import { hashPassword, generateToken } from "@/lib/auth";
 import { z } from "zod";
+import { serverErrorResponse } from "@/lib/apiError";
 
 const registerSchema = z.object({
-  email: z.string().email(),
-  password: z.string().min(6),
-  firstName: z.string().min(1),
-  lastName: z.string().min(1),
-  phone: z.string(),
+  email: z.string().trim().toLowerCase().email(),
+  password: z.string().min(6).max(72),
+  firstName: z.string().trim().min(1).max(50),
+  lastName: z.string().trim().min(1).max(50),
+  phone: z.string().trim().min(5).max(20),
   gender: z.enum(["female", "male", "other"]),
   studentId: z.string().optional(),
   universityEmail: z.string().optional(),
@@ -86,6 +87,6 @@ export async function POST(request: NextRequest) {
         { status: 400 },
       );
     }
-    return NextResponse.json({ error: "Registration failed" }, { status: 500 });
+    return serverErrorResponse(error, "Registration failed");
   }
 }

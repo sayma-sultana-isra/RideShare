@@ -3,6 +3,7 @@ import { connectDB } from "@/lib/db";
 import { User } from "@/lib/models/User";
 import { requireAuth } from "@/lib/auth";
 import { z } from "zod";
+import { escapeRegex, parseIntParam } from "@/lib/utils/regex";
 
 async function checkAdminAccess(request: NextRequest) {
   const authUser = await requireAuth(request);
@@ -37,16 +38,17 @@ export async function GET(request: NextRequest) {
     const searchParams = request.nextUrl.searchParams;
     const search = searchParams.get("search");
     const role = searchParams.get("role");
-    const page = parseInt(searchParams.get("page") || "1");
-    const limit = parseInt(searchParams.get("limit") || "20");
+    const page = parseIntParam(searchParams.get("page"), 1, 1, 100000);
+    const limit = parseIntParam(searchParams.get("limit"), 20, 1, 100);
 
     const query: any = {};
 
     if (search) {
+      const safe = escapeRegex(search);
       query.$or = [
-        { firstName: { $regex: search, $options: "i" } },
-        { lastName: { $regex: search, $options: "i" } },
-        { email: { $regex: search, $options: "i" } },
+        { firstName: { $regex: safe, $options: "i" } },
+        { lastName: { $regex: safe, $options: "i" } },
+        { email: { $regex: safe, $options: "i" } },
       ];
     }
 
@@ -104,8 +106,25 @@ export async function PUT(
       return NextResponse.json({ error: "User ID is required" }, { status: 400 });
     }
 
+    // Safety: an admin must not lock themselves out
+    if (userId === admin.userId) {
+      if (data.role && data.role !== "admin") {
+        return NextResponse.json(
+          { error: "You cannot remove your own admin role" },
+          { status: 400 },
+        );
+      }
+      if (data.status && data.status !== "active") {
+        return NextResponse.json(
+          { error: "You cannot suspend or ban your own account" },
+          { status: 400 },
+        );
+      }
+    }
+
     const user = await User.findByIdAndUpdate(userId, data, {
       new: true,
+      runValidators: true,
     }).select("-password");
 
     if (!user) {
@@ -148,6 +167,13 @@ export async function DELETE(
     const userId = context?.params?.userId || request.nextUrl.searchParams.get("userId");
     if (!userId) {
       return NextResponse.json({ error: "User ID is required" }, { status: 400 });
+    }
+
+    if (userId === admin.userId) {
+      return NextResponse.json(
+        { error: "You cannot delete your own account" },
+        { status: 400 },
+      );
     }
 
     const user = await User.findByIdAndDelete(userId);

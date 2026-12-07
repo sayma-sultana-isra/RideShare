@@ -23,7 +23,7 @@ export const rideSearchSchema = z.object({
 
 export const rideBookingSchema = z.object({
   rideId: z.string().min(1),
-  passengerCount: z.number().int().positive(),
+  passengerCount: z.number().int().positive().max(8),
   seatNumber: z.string().optional(),
   agreedToTerms: z.literal(true),
 });

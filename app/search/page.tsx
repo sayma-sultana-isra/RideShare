@@ -21,10 +21,13 @@ import BookingSheet from "@/components/BookingSheet";
 import SkeletonCard from "@/components/SkeletonCard";
 import { fetchClient } from "@/lib/api";
 import { useToast } from "@/hooks/useToast";
+import { useAuth } from "@/hooks/useAuth";
+import { formatDeparture, relativeStart } from "@/lib/utils/format";
 
 export default function SearchPage() {
   const router = useRouter();
   const { showToast } = useToast();
+  const { user } = useAuth(true);
 
   const [departure, setDeparture] = useState("");
   const [destination, setDestination] = useState("");
@@ -158,7 +161,8 @@ export default function SearchPage() {
               />
             </div>
 
-            {/* Safety Filter Toggle */}
+            {/* Safety Filter Toggle (only women can book women-only rides) */}
+            {user?.gender === "female" && (
             <div className="flex items-center justify-between p-3 border border-gray-150 rounded-2xl bg-gray-50/50">
               <div className="flex items-center gap-2">
                 <Shield className="text-brand w-4 h-4" />
@@ -174,6 +178,7 @@ export default function SearchPage() {
                 <div className="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-brand" />
               </label>
             </div>
+            )}
 
             {/* Submit */}
             <motion.button
@@ -213,7 +218,7 @@ export default function SearchPage() {
                 </div>
                 <h3 className="text-sm font-bold text-gray-800">No rides found.</h3>
                 <p className="text-[11px] text-gray-500 mt-1 max-w-[220px]">
-                  Try widening your search locations or turning off the female-only policy toggle.
+                  Try widening your search locations or checking again later.
                 </p>
               </motion.div>
             ) : (
@@ -272,6 +277,10 @@ export default function SearchPage() {
                           </div>
                         </div>
 
+                        <p className="text-[11px] font-bold text-gray-500 pl-1">
+                          {formatDeparture(ride.departureTime)}
+                        </p>
+
                         <div className="flex items-center justify-between pt-2 border-t border-gray-50">
                           <div>
                             <span className="text-[9px] text-gray-400 font-black uppercase tracking-wider block">
@@ -316,8 +325,8 @@ export default function SearchPage() {
                             </div>
                             <div>
                               <p className="text-xs font-bold text-gray-800">{ride.driver.name}</p>
-                              <p className="text-[9px] text-gray-400 italic font-medium leading-none mt-0.5">
-                                &ldquo;Driving to Science Block A...&rdquo;
+                              <p className="text-[9px] text-gray-400 font-medium leading-none mt-0.5">
+                                {formatDeparture(ride.departureTime)}
                               </p>
                             </div>
                           </div>
@@ -326,7 +335,7 @@ export default function SearchPage() {
 
                         <div className="flex items-center gap-2 pt-1.5">
                           <span className="bg-emerald-50 text-emerald-700 text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full">
-                            Starts in 15 mins
+                            {relativeStart(ride.departureTime)}
                           </span>
                           {ride.safety.genderPolicy === "women_only" && (
                             <span className="bg-red-50 text-brand text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full">
@@ -374,7 +383,7 @@ export default function SearchPage() {
                               {ride.origin.split(",")[0]} Loop
                             </h4>
                             <p className="text-[10px] text-gray-400 font-medium truncate">
-                              Scheduled transit to {ride.destination.split(",")[0]}
+                              To {ride.destination.split(",")[0]} &middot; {ride.availableSeats} seat(s) left
                             </p>
                           </div>
                           <span className="text-xs font-black text-gray-800">${ride.pricePerSeat.toFixed(2)}</span>
@@ -382,7 +391,9 @@ export default function SearchPage() {
 
                         <div className="flex items-center justify-between pt-1">
                           <span className="bg-red-50 text-brand text-[8px] font-black px-2 py-0.5 rounded-md uppercase tracking-wider">
-                            FEMALE PREFERRED
+                            {ride.safety.genderPolicy === "women_only"
+                              ? "FEMALE ONLY"
+                              : formatDeparture(ride.departureTime)}
                           </span>
                           <button
                             onClick={() => handleBook(ride)}

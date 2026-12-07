@@ -1,30 +1,30 @@
 import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
 import { connectDB } from "@/lib/db";
 import { Ride } from "@/lib/models/Ride";
 import { User } from "@/lib/models/User";
-import { rideSearchSchema, enforceGenderPolicy } from "@/lib/safety";
+import { rideSearchSchema } from "@/lib/safety";
 import { requireAuth } from "@/lib/auth";
+import { escapeRegex } from "@/lib/utils/regex";
 
 export async function POST(request: NextRequest) {
   try {
-    const payload = await request.json();
-    const parsed = rideSearchSchema.parse(payload);
-
     // Authenticate user
     const authUser = await requireAuth(request);
     if (!authUser) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
+    const payload = await request.json();
+    const parsed = rideSearchSchema.parse(payload);
+
     await connectDB();
 
-    // Get user details
     const user = await User.findById(authUser.userId);
     if (!user) {
       return NextResponse.json({ error: "User not found" }, { status: 404 });
     }
 
-    // Verify user is fully verified
     if (!user.verifiedEmail || !user.verifiedStudentId) {
       return NextResponse.json(
         { error: "You must verify your email and student ID to search rides" },
@@ -32,75 +32,103 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Query rides based on search criteria
+    const now = new Date();
     const query: any = {
       status: "active",
-      "origin.address": { $regex: parsed.origin, $options: "i" },
-      "destination.address": { $regex: parsed.destination, $options: "i" },
+      "origin.address": { $regex: escapeRegex(parsed.origin.trim()), $options: "i" },
+      "destination.address": {
+        $regex: escapeRegex(parsed.destination.trim()),
+        $options: "i",
+      },
       availableSeats: { $gt: 0 },
+      driverId: { $ne: String(user._id) }, // don't show my own rides
+      pricePerSeat: {
+        $gte: parsed.filters.priceRange[0],
+        $lte: parsed.filters.priceRange[1],
+      },
+      driverRating: { $gte: parsed.filters.driverRating },
+      // only rides that haven't left yet (small grace period)
+      departureTime: { $gte: new Date(now.getTime() - 15 * 60 * 1000) },
     };
 
-    // Add date filter if provided
+    if (parsed.filters.luggageSpace) {
+      query["rules.luggage"] = true;
+    }
+
+    // Optional date filter
     if (parsed.date) {
-      const searchDate = new Date(parsed.date);
-      const nextDay = new Date(searchDate);
-      nextDay.setDate(nextDay.getDate() + 1);
-      query.departureTime = { $gte: searchDate, $lt: nextDay };
+      const dayStart = new Date(parsed.date);
+      if (Number.isNaN(dayStart.getTime())) {
+        return NextResponse.json({ error: "Invalid date" }, { status: 400 });
+      }
+      const dayEnd = new Date(dayStart);
+      dayEnd.setDate(dayEnd.getDate() + 1);
+      query.departureTime = {
+        $gte: dayStart > now ? dayStart : query.departureTime.$gte,
+        $lt: dayEnd,
+      };
     }
 
-    // Apply gender policy filter on backend (critical for safety)
-    const genderPolicyFilter: any = {};
+    // ---- Gender policy, enforced from the user's REAL gender ----
+    // Rides this user is actually allowed to book:
+    //  - "any" rides: everyone
+    //  - "women_only": only female users
+    //  - "same_gender_only": only users whose gender matches the driver's
+    const eligible: any[] = [{ genderPolicy: "any" }];
+    if (user.gender === "female") {
+      eligible.push({ genderPolicy: "women_only" });
+    }
+    eligible.push({ genderPolicy: "same_gender_only", driverGender: user.gender });
+
+    // What the user asked to see
+    let requested: any;
     if (parsed.safety.genderPolicy === "women_only") {
-      genderPolicyFilter.genderPolicy = { $in: ["any", "women_only"] };
+      requested = { genderPolicy: "women_only" };
     } else if (parsed.safety.genderPolicy === "same_gender_only") {
-      genderPolicyFilter.genderPolicy = "same_gender_only";
+      requested = { genderPolicy: "same_gender_only" };
+    } else {
+      requested = {};
     }
-    // For "any", no additional filter needed
-
-    query.$and = [genderPolicyFilter];
+    query.$and = [{ $or: eligible }, requested];
 
     const rides = await Ride.find(query)
       .populate("driverId", "firstName lastName rating profileImage")
       .sort({ departureTime: 1 })
       .limit(50);
 
-    // Filter by price range
-    const filteredRides = rides.filter(
-      (ride) =>
-        ride.pricePerSeat >= parsed.filters.priceRange[0] &&
-        ride.pricePerSeat <= parsed.filters.priceRange[1] &&
-        ride.driverRating >= parsed.filters.driverRating,
-    );
-
-    // Format results
-    const results = filteredRides.map((ride) => ({
-      id: ride._id,
-      origin: ride.origin.address,
-      destination: ride.destination.address,
-      departureTime: ride.departureTime,
-      estimatedArrivalTime: ride.estimatedArrivalTime,
-      pricePerSeat: ride.pricePerSeat,
-      availableSeats: ride.availableSeats,
-      totalSeats: ride.totalSeats,
-      driver: {
-        id: ride.driverId,
-        name: `${ride.driverName}`,
-        rating: ride.driverRating,
-        verified: ride.vehicleInfo?.licensePlate ? true : false,
-      },
-      safety: {
-        genderPolicy: ride.genderPolicy,
-      },
-      amenities: ride.amenities,
-      rules: ride.rules,
-    }));
+    const results = rides.map((ride) => {
+      const driver: any = ride.driverId;
+      return {
+        id: ride._id,
+        origin: ride.origin.address,
+        destination: ride.destination.address,
+        departureTime: ride.departureTime,
+        estimatedArrivalTime: ride.estimatedArrivalTime,
+        pricePerSeat: ride.pricePerSeat,
+        availableSeats: ride.availableSeats,
+        totalSeats: ride.totalSeats,
+        driver: {
+          id: driver?._id || ride.driverId,
+          name: ride.driverName || `${driver?.firstName ?? ""} ${driver?.lastName ?? ""}`.trim(),
+          rating: typeof ride.driverRating === "number" ? ride.driverRating : driver?.rating ?? 5,
+        },
+        safety: {
+          genderPolicy: ride.genderPolicy,
+        },
+        amenities: ride.amenities,
+        rules: ride.rules,
+      };
+    });
 
     return NextResponse.json({ results }, { status: 200 });
   } catch (error) {
     console.error("Search error:", error);
-    return NextResponse.json(
-      { error: "Invalid search payload" },
-      { status: 400 },
-    );
+    if (error instanceof z.ZodError) {
+      return NextResponse.json(
+        { error: "Invalid search request", details: error.errors },
+        { status: 400 },
+      );
+    }
+    return NextResponse.json({ error: "Search failed" }, { status: 500 });
   }
 }

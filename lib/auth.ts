@@ -1,9 +1,19 @@
 import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
 import { NextRequest, NextResponse } from "next/server";
+import { connectDB } from "@/lib/db";
+import { User } from "@/lib/models/User";
 
-const JWT_SECRET =
-  process.env.JWT_SECRET || "your-secret-key-change-in-production";
+const DEV_FALLBACK_SECRET = "dev-only-insecure-secret-change-me";
+
+function getJwtSecret(): string {
+  const secret = process.env.JWT_SECRET;
+  if (secret) return secret;
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("JWT_SECRET environment variable must be set in production");
+  }
+  return DEV_FALLBACK_SECRET;
+}
 
 export interface JWTPayload {
   userId: string;
@@ -23,14 +33,14 @@ export async function comparePasswords(
 }
 
 export function generateToken(payload: JWTPayload): string {
-  return jwt.sign(payload, JWT_SECRET, {
+  return jwt.sign(payload, getJwtSecret(), {
     expiresIn: "7d",
   });
 }
 
 export function verifyToken(token: string): JWTPayload | null {
   try {
-    return jwt.verify(token, JWT_SECRET) as JWTPayload;
+    return jwt.verify(token, getJwtSecret()) as JWTPayload;
   } catch {
     return null;
   }
@@ -58,6 +68,11 @@ export function createSuccessResponse(data: any, status: number = 200) {
   return NextResponse.json(data, { status });
 }
 
+/**
+ * Validates the bearer token AND confirms the account still exists and is not
+ * suspended/banned. The role comes from the database, not the (possibly stale)
+ * token, so role changes and bans take effect immediately.
+ */
 export async function requireAuth(
   request: NextRequest,
 ): Promise<JWTPayload | null> {
@@ -66,5 +81,19 @@ export async function requireAuth(
     return null;
   }
 
-  return verifyToken(token);
+  const payload = verifyToken(token);
+  if (!payload) {
+    return null;
+  }
+
+  await connectDB();
+  const user = await User.findById(payload.userId).select("role status email");
+  if (!user) {
+    return null;
+  }
+  if (user.status && user.status !== "active") {
+    return null;
+  }
+
+  return { userId: payload.userId, email: user.email, role: user.role };
 }

@@ -38,12 +38,16 @@ interface RideMapProps {
 // Helper to fit the bounds of the map dynamically
 function FitBounds({ points }: { points: [number, number][] }) {
   const map = useMap();
+  // Depend on the values, not the array identity, otherwise the map re-fits
+  // (and resets the user's pan/zoom) on every unrelated re-render.
+  const key = JSON.stringify(points);
   useEffect(() => {
     if (points && points.length > 0) {
       const bounds = L.latLngBounds(points);
       map.fitBounds(bounds, { padding: [30, 30] });
     }
-  }, [points, map]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, map]);
   return null;
 }
 

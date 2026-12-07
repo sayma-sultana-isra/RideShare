@@ -20,6 +20,7 @@ import Header from "@/components/Header";
 import { useAuth } from "@/hooks/useAuth";
 import { fetchClient } from "@/lib/api";
 import { useToast } from "@/hooks/useToast";
+import { localDateString } from "@/lib/utils/format";
 
 // Dynamic import for Leaflet map component (SSR bypass)
 const RideMap = dynamic(() => import("@/components/RideMap"), { ssr: false });
@@ -33,7 +34,9 @@ export default function PostRidePage() {
   const [from, setFrom] = useState("University North Gate");
   const [to, setTo] = useState("Downtown Tech Hub");
   const [seats, setSeats] = useState(3);
+  const [date, setDate] = useState(localDateString());
   const [time, setTime] = useState("08:30");
+  const [price, setPrice] = useState(5);
   const [femaleOnly, setFemaleOnly] = useState(false);
   const [loading, setLoading] = useState(false);
   const [optimizingPath, setOptimizingPath] = useState(false);
@@ -64,16 +67,25 @@ export default function PostRidePage() {
   };
 
   const handlePost = async () => {
-    if (!from || !to || !time) {
+    if (!from.trim() || !to.trim() || !time || !date) {
       showToast("Please fill in all details", "error");
+      return;
+    }
+    if (!Number.isFinite(price) || price < 0) {
+      showToast("Please enter a valid seat price", "error");
+      return;
+    }
+
+    // Combine the chosen LOCAL date + time (new Date(y-m-dTh:m) is local time)
+    const departure = new Date(`${date}T${time}:00`);
+    if (Number.isNaN(departure.getTime()) || departure.getTime() < Date.now()) {
+      showToast("Departure must be in the future", "error");
       return;
     }
 
     setLoading(true);
     try {
-      // Create a valid departureTime ISO string combining today and the time selected
-      const todayStr = new Date().toISOString().split("T")[0];
-      const departureTime = new Date(`${todayStr}T${time}:00`).toISOString();
+      const departureTime = departure.toISOString();
 
       const payload = {
         origin: {
@@ -88,7 +100,7 @@ export default function PostRidePage() {
         },
         departureTime,
         totalSeats: seats,
-        pricePerSeat: 5.00, // Default seat price for campus carpool
+        pricePerSeat: price,
         genderPolicy: femaleOnly ? "women_only" : "any",
       };
 
@@ -234,6 +246,36 @@ export default function PostRidePage() {
                   </div>
                 </div>
 
+                {/* Seat price */}
+                <div className="rs-card p-5 bg-white space-y-3">
+                  <h3 className="text-xs font-black uppercase tracking-wider text-gray-400">
+                    Price per Seat ($)
+                  </h3>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.5"
+                    value={price}
+                    onChange={(e) => setPrice(parseFloat(e.target.value) || 0)}
+                    className="rs-input font-bold text-gray-800 text-sm"
+                  />
+                </div>
+
+                {/* Departure Date */}
+                <div className="rs-card p-5 bg-white space-y-3">
+                  <h3 className="text-xs font-black uppercase tracking-wider text-gray-400">
+                    Departure Date
+                  </h3>
+                  <input
+                    type="date"
+                    value={date}
+                    min={localDateString()}
+                    onChange={(e) => setDate(e.target.value)}
+                    className="rs-input font-bold text-gray-800 text-sm"
+                    required
+                  />
+                </div>
+
                 {/* Departure Time */}
                 <div className="rs-card p-5 bg-white space-y-3">
                   <h3 className="text-xs font-black uppercase tracking-wider text-gray-400">
@@ -266,7 +308,7 @@ export default function PostRidePage() {
                       <div>
                         <h4 className="text-sm font-bold text-gray-800">Female Only Ride</h4>
                         <p className="text-[11px] text-gray-500 leading-snug mt-0.5">
-                          Restricts ride visibility to verified female passengers only.
+                          Only female passengers can see and book this ride.
                         </p>
                       </div>
                     </div>
@@ -345,7 +387,19 @@ export default function PostRidePage() {
                     </p>
                     <p className="flex justify-between">
                       <span className="text-gray-400">Departure Time:</span>
-                      <span className="text-gray-800">{time} AM</span>
+                      <span className="text-gray-800">
+                        {new Date(`${date}T${time}:00`).toLocaleString([], {
+                          weekday: "short",
+                          month: "short",
+                          day: "numeric",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
+                      </span>
+                    </p>
+                    <p className="flex justify-between">
+                      <span className="text-gray-400">Price / Seat:</span>
+                      <span className="text-gray-800">${price.toFixed(2)}</span>
                     </p>
                     <p className="flex justify-between">
                       <span className="text-gray-400">Policy:</span>

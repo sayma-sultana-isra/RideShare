@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, X, Bell, Car } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
+import { fetchClient } from "@/lib/api";
 
 interface HeaderProps {
   showBack?: boolean;
@@ -23,29 +24,85 @@ export default function Header({
   const [initials, setInitials] = useState("");
   const [isAuthed, setIsAuthed] = useState(false);
   const [showNotificationsMenu, setShowNotificationsMenu] = useState(false);
-  const [notifications, setNotifications] = useState([
-    {
-      id: "1",
-      title: "Ride Confirmed!",
-      message: "Professor Marcus confirmed your booking for 8:30 AM.",
-      time: "2m ago",
-      unread: true,
-    },
-    {
-      id: "2",
-      title: "Driver Arrived",
-      message: "Alex Thompson is waiting at Student Commons.",
-      time: "15m ago",
-      unread: true,
-    },
-    {
-      id: "3",
-      title: "New Match Found",
-      message: "A new ride fits your search criteria from Gate A.",
-      time: "1h ago",
-      unread: false,
-    },
-  ]);
+  type Notice = {
+    id: string;
+    title: string;
+    message: string;
+    time: string;
+    at: number;
+  };
+  const [notifications, setNotifications] = useState<Notice[]>([]);
+  const [seenAt, setSeenAt] = useState(0);
+
+  const timeAgo = (ms: number) => {
+    const min = Math.round((Date.now() - ms) / 60000);
+    if (min < 1) return "just now";
+    if (min < 60) return `${min}m ago`;
+    const h = Math.round(min / 60);
+    if (h < 24) return `${h}h ago`;
+    return `${Math.round(h / 24)}d ago`;
+  };
+
+  // Notifications are derived from the user's real bookings
+  useEffect(() => {
+    if (!showNotification) return;
+    let cancelled = false;
+    try {
+      const token = localStorage.getItem("rideshare_token");
+      const userStr = localStorage.getItem("rideshare_user");
+      if (!token || !userStr) return;
+      const me = JSON.parse(userStr);
+      setSeenAt(Number(localStorage.getItem("rideshare_notif_seen") || 0));
+
+      fetchClient("/api/bookings")
+        .then((data) => {
+          if (cancelled) return;
+          const items: Notice[] = (data.bookings || [])
+            .slice(0, 10)
+            .map((b: any) => {
+              const route = `${b.rideId?.origin?.address || "?"} → ${
+                b.rideId?.destination?.address || "?"
+              }`;
+              const at = new Date(b.updatedAt || b.createdAt).getTime();
+              const iAmDriver = (b.driverId?._id || b.driverId) === me.id;
+              const who = `${b.passengerId?.firstName || "A passenger"}`;
+              let title = "";
+              let message = route;
+              if (iAmDriver) {
+                if (b.status === "cancelled") {
+                  title = "Booking cancelled";
+                  message = `${who} cancelled: ${route}`;
+                } else {
+                  title = "New booking";
+                  message = `${who} booked ${b.passengerCount} seat(s): ${route}`;
+                }
+              } else if (b.status === "cancelled") {
+                title = "Booking cancelled";
+              } else if (b.status === "completed") {
+                title = "Ride completed";
+              } else {
+                title = "Booking confirmed";
+              }
+              return { id: b._id, title, message, time: timeAgo(at), at };
+            })
+            .sort((x: Notice, y: Notice) => y.at - x.at);
+          setNotifications(items);
+        })
+        .catch(() => {});
+    } catch {
+      /* ignore */
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [showNotification]);
+
+  const markAllRead = () => {
+    const now = Date.now();
+    localStorage.setItem("rideshare_notif_seen", String(now));
+    setSeenAt(now);
+  };
+  const isUnread = (n: { at: number }) => n.at > seenAt;
 
   useEffect(() => {
     try {
@@ -115,7 +172,7 @@ export default function Header({
               className="p-1.5 hover:bg-gray-50 rounded-full relative transition-colors focus:outline-none flex items-center justify-center"
             >
               <Bell className="w-5 h-5 text-gray-500" />
-              {notifications.some((n) => n.unread) && (
+              {notifications.some(isUnread) && (
                 <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 bg-brand rounded-full border-2 border-white animate-pulse-dot" />
               )}
             </button>
@@ -140,35 +197,30 @@ export default function Header({
                         Notifications
                       </span>
                       <button
-                        onClick={() => {
-                          setNotifications(
-                            notifications.map((n) => ({ ...n, unread: false }))
-                          );
-                        }}
+                        onClick={markAllRead}
                         className="text-[9px] font-black text-brand uppercase tracking-wider hover:underline"
                       >
                         Mark all read
                       </button>
                     </div>
                     <div className="max-h-64 overflow-y-auto divide-y divide-gray-50">
+                      {notifications.length === 0 && (
+                        <p className="px-4 py-6 text-center text-[11px] text-gray-400 font-semibold">
+                          No notifications yet.
+                        </p>
+                      )}
                       {notifications.map((n) => (
                         <div
                           key={n.id}
-                          onClick={() => {
-                            setNotifications(
-                              notifications.map((item) =>
-                                item.id === n.id ? { ...item, unread: false } : item
-                              )
-                            );
-                          }}
+                          onClick={markAllRead}
                           className={`px-4 py-3 hover:bg-gray-50 transition-colors cursor-pointer flex flex-col gap-0.5 ${
-                            n.unread ? "bg-red-50/30" : ""
+                            isUnread(n) ? "bg-red-50/30" : ""
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span
                               className={`text-xs font-bold ${
-                                n.unread ? "text-gray-950 font-black" : "text-gray-700"
+                                isUnread(n) ? "text-gray-950 font-black" : "text-gray-700"
                               }`}
                             >
                               {n.title}

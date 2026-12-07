@@ -14,6 +14,9 @@ export interface IUser {
   studentId?: string;
   universityEmail?: string;
   role: "driver" | "passenger" | "admin";
+  status: "active" | "suspended" | "banned";
+  bio?: string;
+  majorAndYear?: string;
   rating: number;
   rideCount: number;
   verificationDocuments: {
@@ -82,6 +85,13 @@ const userSchema = new mongoose.Schema<IUser>(
       enum: ["driver", "passenger", "admin"],
       default: "passenger",
     },
+    status: {
+      type: String,
+      enum: ["active", "suspended", "banned"],
+      default: "active",
+    },
+    bio: { type: String, maxlength: 280 },
+    majorAndYear: { type: String, maxlength: 80 },
     rating: {
       type: Number,
       default: 5,

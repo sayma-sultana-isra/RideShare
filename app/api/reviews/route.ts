@@ -5,14 +5,15 @@ import { User } from "@/lib/models/User";
 import { Booking } from "@/lib/models/Booking";
 import { requireAuth } from "@/lib/auth";
 import { z } from "zod";
+import mongoose from "mongoose";
 
 const createReviewSchema = z.object({
   rideId: z.string(),
   bookingId: z.string(),
   revieweeId: z.string(),
   rating: z.number().min(1).max(5),
-  title: z.string().optional(),
-  comment: z.string().optional(),
+  title: z.string().max(100).optional(),
+  comment: z.string().max(1000).optional(),
   categories: z
     .object({
       communication: z.number().min(1).max(5).optional(),
@@ -48,9 +49,14 @@ export async function GET(
 
     const query: any = {};
 
-    if (userId) {
-      query.revieweeId = userId;
+    if (!userId) {
+      return NextResponse.json(
+        { error: "Unauthorized" },
+        { status: 401 },
+      );
     }
+
+    query.revieweeId = userId;
 
     const reviews = await Review.find(query)
       .populate("reviewerId", "firstName lastName profileImage")
@@ -94,22 +100,51 @@ export async function POST(request: NextRequest) {
 
     await connectDB();
 
+    if (!mongoose.isValidObjectId(data.bookingId)) {
+      return NextResponse.json({ error: "Booking not found" }, { status: 404 });
+    }
+
     // Check if booking exists and user was part of it
     const booking = await Booking.findById(data.bookingId);
     if (!booking) {
       return NextResponse.json({ error: "Booking not found" }, { status: 404 });
     }
 
-    // Verify user is part of this booking
-    if (
-      booking.passengerId.toString() !== authUser.userId &&
-      booking.driverId.toString() !== authUser.userId
-    ) {
+    const isPassenger = booking.passengerId.toString() === authUser.userId;
+    const isDriver = booking.driverId.toString() === authUser.userId;
+    if (!isPassenger && !isDriver) {
       return NextResponse.json(
         { error: "Unauthorized to review this booking" },
         { status: 403 },
       );
     }
+
+    // The review must be about the OTHER person on this booking, for this ride
+    const expectedReviewee = isPassenger
+      ? booking.driverId.toString()
+      : booking.passengerId.toString();
+    if (data.revieweeId !== expectedReviewee) {
+      return NextResponse.json(
+        { error: "You can only review the other person on this booking" },
+        { status: 400 },
+      );
+    }
+    if (data.rideId !== booking.rideId.toString()) {
+      return NextResponse.json(
+        { error: "Ride does not match this booking" },
+        { status: 400 },
+      );
+    }
+
+    // Reviews are for rides that actually happened
+    if (booking.status === "cancelled") {
+      return NextResponse.json(
+        { error: "A cancelled booking cannot be reviewed" },
+        { status: 400 },
+      );
+    }
+
+    const reviewType = isPassenger ? "driver_review" : "passenger_review";
 
     // Check if review already exists
     const existingReview = await Review.findOne({
@@ -135,7 +170,7 @@ export async function POST(request: NextRequest) {
       title: data.title,
       comment: data.comment,
       categories: data.categories,
-      type: data.type,
+      type: reviewType,
     });
 
     await review.save();

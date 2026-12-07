@@ -22,6 +22,7 @@ import SkeletonCard from "@/components/SkeletonCard";
 import { useAuth } from "@/hooks/useAuth";
 import { fetchClient } from "@/lib/api";
 import { useToast } from "@/hooks/useToast";
+import { formatDeparture } from "@/lib/utils/format";
 
 export default function DashboardPage() {
   const router = useRouter();
@@ -29,56 +30,129 @@ export default function DashboardPage() {
   const { showToast } = useToast();
 
   const [loadingRides, setLoadingRides] = useState(true);
-  const [upcomingRides, setUpcomingRides] = useState<any[]>([]);
-  const [activeRide, setActiveRide] = useState<any | null>(null);
+  // each entry: { ride, role: "driver" | "passenger", booking?: any }
+  const [entries, setEntries] = useState<any[]>([]);
+  const [view, setView] = useState<"upcoming" | "history">("upcoming");
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
 
-  // Chat modal state
-  const [isChatOpen, setIsChatOpen] = useState(false);
+  // Chat modal state (local only: messages are not stored on the server yet)
+  const [chatWith, setChatWith] = useState<string | null>(null);
   const [chatMessage, setChatMessage] = useState("");
-  const [chatMessages, setChatMessages] = useState<string[]>([
-    "Hey! Are you still at the Library?",
-    "Yes, wrapping up in 5 mins. I will wait by the gate.",
-  ]);
+  const [chatMessages, setChatMessages] = useState<
+    { text: string; mine: boolean }[]
+  >([]);
 
   useEffect(() => {
     if (!token) return;
+    let cancelled = false;
 
     async function getMyRides() {
       try {
-        const data = await fetchClient("/api/rides/my-rides");
-        // Flatten or list the driving + booked upcoming rides
-        const driving = data.driving || [];
-        const booked = data.booked || [];
+        const [rideData, bookingData] = await Promise.all([
+          fetchClient("/api/rides/my-rides"),
+          fetchClient("/api/bookings").catch(() => ({ bookings: [] })),
+        ]);
 
-        const allRides = [...driving, ...booked];
-        // Sort by departureTime
-        allRides.sort(
+        const myId = user?.id;
+        const bookings: any[] = bookingData.bookings || [];
+        const bookingByRide = new Map<string, any>();
+        bookings.forEach((b) => {
+          const pid = b.passengerId?._id || b.passengerId;
+          const rid = b.rideId?._id || b.rideId;
+          if (pid === myId && b.status !== "cancelled") {
+            bookingByRide.set(String(rid), b);
+          }
+        });
+
+        const list = [
+          ...(rideData.driving || []).map((ride: any) => ({
+            ride,
+            role: "driver",
+          })),
+          ...(rideData.booked || []).map((ride: any) => ({
+            ride,
+            role: "passenger",
+            booking: bookingByRide.get(String(ride._id)),
+          })),
+        ];
+        list.sort(
           (a: any, b: any) =>
-            new Date(a.departureTime).getTime() - new Date(b.departureTime).getTime()
+            new Date(a.ride.departureTime).getTime() -
+            new Date(b.ride.departureTime).getTime(),
         );
-
-        // Find if there is an active ride (status === 'active')
-        const active = allRides.find((r: any) => r.status === "active");
-        setActiveRide(active || null);
-
-        // Filter out the active one for other upcoming rides
-        const upcoming = allRides.filter((r: any) => r._id !== active?._id);
-        setUpcomingRides(upcoming);
+        if (!cancelled) setEntries(list);
       } catch (err: any) {
         console.error(err);
-        showToast(err.message || "Failed to load rides", "error");
+        if (!cancelled) showToast(err.message || "Failed to load rides", "error");
       } finally {
-        setLoadingRides(false);
+        if (!cancelled) setLoadingRides(false);
       }
     }
 
     getMyRides();
-  }, [token, showToast]);
+    return () => {
+      cancelled = true;
+    };
+  }, [token, user?.id, reloadKey, showToast]);
+
+  const now = Date.now();
+  const GRACE_MS = 3 * 60 * 60 * 1000; // a ride is "current" for 3h after departure
+  const isLive = (e: any) =>
+    e.ride.status === "active" &&
+    new Date(e.ride.departureTime).getTime() > now - GRACE_MS;
+
+  const liveEntries = entries.filter(isLive);
+  const historyEntries = entries
+    .filter((e) => !isLive(e))
+    .sort(
+      (a, b) =>
+        new Date(b.ride.departureTime).getTime() -
+        new Date(a.ride.departureTime).getTime(),
+    );
+
+  // "Active now": a live ride leaving within the next hour or already started
+  const activeEntry =
+    liveEntries.find(
+      (e) => new Date(e.ride.departureTime).getTime() <= now + 60 * 60 * 1000,
+    ) || null;
+  const upcomingEntries = liveEntries.filter((e) => e !== activeEntry);
+  const shownEntries = view === "history" ? historyEntries : upcomingEntries;
+
+  const handleCancel = async (entry: any) => {
+    const isDriver = entry.role === "driver";
+    const msg = isDriver
+      ? "Cancel this ride? All passengers' bookings will be cancelled."
+      : "Cancel your booking for this ride?";
+    if (!confirm(msg)) return;
+
+    setBusyId(entry.ride._id);
+    try {
+      if (isDriver) {
+        await fetchClient("/api/rides", {
+          method: "PUT",
+          body: JSON.stringify({ rideId: entry.ride._id, status: "cancelled" }),
+        });
+      } else if (entry.booking) {
+        await fetchClient(`/api/bookings?bookingId=${entry.booking._id}`, {
+          method: "DELETE",
+        });
+      } else {
+        throw new Error("Booking not found");
+      }
+      showToast(isDriver ? "Ride cancelled" : "Booking cancelled", "success");
+      setReloadKey((k) => k + 1);
+    } catch (err: any) {
+      showToast(err.message || "Could not cancel", "error");
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const handleSendMessage = (e: React.FormEvent) => {
     e.preventDefault();
     if (!chatMessage.trim()) return;
-    setChatMessages([...chatMessages, chatMessage.trim()]);
+    setChatMessages([...chatMessages, { text: chatMessage.trim(), mine: true }]);
     setChatMessage("");
   };
 
@@ -158,7 +232,7 @@ export default function DashboardPage() {
             {/* History */}
             <motion.div
               whileTap={{ scale: 0.96 }}
-              onClick={() => router.push("/dashboard")} // Routing to self as history/dashboard context
+              onClick={() => setView("history")}
               className="bg-gray-150 hover:bg-gray-200 p-5 rounded-2xl cursor-pointer text-gray-800 flex flex-col justify-between h-28 shadow-sm transition-colors"
               style={{ backgroundColor: "#E5E7EB" }}
             >
@@ -190,25 +264,28 @@ export default function DashboardPage() {
               PRO TIP
             </span>
             <p className="text-xs font-semibold text-gray-600 leading-snug">
-              Students who carpool 3× a week save up to $45 in weekly parking fees and reduce CO2 emissions!
+              Sharing a ride splits fuel costs and takes cars off campus roads. Post a ride to start saving.
             </p>
           </div>
         </section>
 
-        {/* My Upcoming Rides section */}
+        {/* My Rides section */}
         <section className="px-4 py-2 flex-1">
           <div className="flex items-center justify-between mb-4">
             <h2 className="text-base font-black text-gray-900 uppercase tracking-wider">
-              My Upcoming Rides
+              {view === "history" ? "Ride History" : "My Upcoming Rides"}
             </h2>
-            <Link href="/dashboard" className="text-xs font-bold text-brand hover:underline">
-              View All
-            </Link>
+            <button
+              onClick={() => setView(view === "history" ? "upcoming" : "history")}
+              className="text-xs font-bold text-brand hover:underline"
+            >
+              {view === "history" ? "Back to Upcoming" : "View History"}
+            </button>
           </div>
 
           {loadingRides ? (
             <SkeletonCard type="dashboard" />
-          ) : !activeRide && upcomingRides.length === 0 ? (
+          ) : view === "upcoming" && !activeEntry && upcomingEntries.length === 0 ? (
             /* Empty state */
             <div className="flex flex-col items-center text-center justify-center p-8 bg-white border border-gray-100 rounded-3xl min-h-[200px]">
               <div className="w-14 h-14 bg-red-50 text-brand rounded-full flex items-center justify-center mb-4">
@@ -233,113 +310,132 @@ export default function DashboardPage() {
                 </button>
               </div>
             </div>
+          ) : view === "history" && shownEntries.length === 0 ? (
+            <div className="flex flex-col items-center text-center justify-center p-8 bg-white border border-gray-100 rounded-3xl min-h-[160px]">
+              <History size={26} className="text-gray-300 mb-3" />
+              <h3 className="text-sm font-bold text-gray-800">No past rides yet.</h3>
+            </div>
           ) : (
             <div className="space-y-4">
               {/* Active Ride Card */}
-              {activeRide && (
+              {view === "upcoming" && activeEntry && (
                 <div className="rs-card p-4 border-l-4 border-brand bg-white relative">
                   <div className="flex items-start justify-between mb-3">
                     <div className="flex items-center gap-2">
                       <div className="bg-brand/10 text-brand rounded-lg px-2 py-0.5 text-[9px] font-black uppercase tracking-wider">
-                        ACTIVE NOW
+                        {new Date(activeEntry.ride.departureTime).getTime() > now
+                          ? "LEAVING SOON"
+                          : "IN PROGRESS"}
                       </div>
                       <span className="text-sm font-bold text-gray-900 truncate max-w-[150px]">
-                        {(activeRide.origin?.address || activeRide.origin || "").split(",")[0]} Route
+                        {(activeEntry.ride.origin?.address || "").split(",")[0]} Route
                       </span>
                     </div>
                     <span className="text-lg font-black text-gray-900">
-                      {new Date(activeRide.departureTime).toLocaleTimeString([], {
+                      {new Date(activeEntry.ride.departureTime).toLocaleTimeString([], {
                         hour: "2-digit",
                         minute: "2-digit",
                       })}
                     </span>
                   </div>
 
-                  {/* Pickup and Destination */}
                   <div className="text-xs text-gray-600 pl-1 space-y-2 mb-4">
                     <div className="flex items-center gap-2">
                       <span className="w-2 h-2 rounded-full bg-brand" />
                       <span className="font-semibold text-gray-800 truncate">
-                        {activeRide.origin?.address || activeRide.origin}
+                        {activeEntry.ride.origin?.address}
                       </span>
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="w-2 h-2 rounded-full bg-gray-400" />
                       <span className="font-semibold text-gray-800 truncate">
-                        {activeRide.destination?.address || activeRide.destination}
+                        {activeEntry.ride.destination?.address}
                       </span>
                     </div>
                   </div>
 
-                  {/* Animated Progress Bar */}
-                  <div className="flex justify-between items-center text-[10px] font-bold text-gray-400 uppercase mb-1.5">
-                    <span>EN ROUTE</span>
-                    <span>2.4 KM REMAINING</span>
-                  </div>
-                  <div className="w-full h-1.5 bg-gray-100 rounded-full mb-4 overflow-hidden">
-                    <motion.div
-                      initial={{ width: 0 }}
-                      animate={{ width: "60%" }}
-                      transition={{ duration: 1, ease: "easeInOut" }}
-                      className="h-full bg-brand rounded-full"
-                    />
-                  </div>
-
-                  {/* Driver and message button */}
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2.5">
                       <div className="w-9 h-9 rounded-full bg-brand text-white flex items-center justify-center font-bold text-sm">
-                        {activeRide.driverName ? activeRide.driverName[0].toUpperCase() : "M"}
+                        {(activeEntry.ride.driverName || "D")[0].toUpperCase()}
                       </div>
                       <div>
                         <p className="text-xs font-bold text-gray-800">
-                          {activeRide.driverName || "Marcus Chen"}
+                          {activeEntry.role === "driver"
+                            ? "You're driving"
+                            : activeEntry.ride.driverName}
                         </p>
                         <p className="text-[10px] text-gray-400">
-                          Verified Graduate Student
+                          {activeEntry.role === "driver"
+                            ? `${activeEntry.ride.totalSeats - activeEntry.ride.availableSeats} of ${activeEntry.ride.totalSeats} seats booked`
+                            : "Your driver"}
                         </p>
                       </div>
                     </div>
-                    <motion.button
-                      whileTap={{ scale: 0.96 }}
-                      onClick={() => setIsChatOpen(true)}
-                      className="flex items-center gap-1.5 border border-gray-200 px-3 py-1.5 text-[10px] font-black rounded-lg text-gray-600 hover:bg-gray-50 transition-colors uppercase tracking-wider"
-                    >
-                      <MessageSquare size={12} />
-                      MESSAGE
-                    </motion.button>
+                    <div className="flex items-center gap-2">
+                      <motion.button
+                        whileTap={{ scale: 0.96 }}
+                        onClick={() => router.push("/status")}
+                        className="flex items-center gap-1.5 border border-gray-200 px-3 py-1.5 text-[10px] font-black rounded-lg text-gray-600 hover:bg-gray-50 transition-colors uppercase tracking-wider"
+                      >
+                        TRACK
+                      </motion.button>
+                      {activeEntry.role === "passenger" && (
+                        <motion.button
+                          whileTap={{ scale: 0.96 }}
+                          onClick={() => {
+                            setChatWith(activeEntry.ride.driverName || "Driver");
+                            setChatMessages([]);
+                          }}
+                          className="flex items-center gap-1.5 border border-gray-200 px-3 py-1.5 text-[10px] font-black rounded-lg text-gray-600 hover:bg-gray-50 transition-colors uppercase tracking-wider"
+                        >
+                          <MessageSquare size={12} />
+                          MESSAGE
+                        </motion.button>
+                      )}
+                    </div>
                   </div>
+
+                  <button
+                    onClick={() => handleCancel(activeEntry)}
+                    disabled={busyId === activeEntry.ride._id}
+                    className="mt-3 text-[10px] font-black uppercase tracking-wider text-gray-400 hover:text-brand disabled:opacity-50"
+                  >
+                    {activeEntry.role === "driver" ? "Cancel ride" : "Cancel booking"}
+                  </button>
                 </div>
               )}
 
-              {/* Confirmed Upcoming Rides */}
-              {upcomingRides.map((ride: any) => {
-                const depDate = new Date(ride.departureTime);
-                const isTomorrow =
-                  new Date(Date.now() + 24 * 60 * 60 * 1000).toDateString() ===
-                  depDate.toDateString();
-                const dateString = isTomorrow
-                  ? `Tomorrow, ${depDate.toLocaleTimeString([], {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    })}`
-                  : depDate.toLocaleDateString([], {
-                      weekday: "short",
-                      month: "short",
-                      day: "numeric",
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    });
+              {/* Ride cards */}
+              {shownEntries.map((entry: any) => {
+                const ride = entry.ride;
+                const isLiveRide = isLive(entry);
+                const badge = !isLiveRide
+                  ? ride.status === "cancelled"
+                    ? "CANCELLED"
+                    : ride.status === "completed"
+                      ? "COMPLETED"
+                      : "PAST"
+                  : entry.role === "driver"
+                    ? "DRIVING"
+                    : "BOOKED";
+                const badgeClass =
+                  badge === "CANCELLED"
+                    ? "text-gray-500 bg-gray-100"
+                    : "text-brand bg-brand/5";
+                const booked = ride.totalSeats - ride.availableSeats;
 
                 return (
                   <div key={ride._id} className="rs-card p-4 bg-white relative">
                     <div className="flex items-center justify-between mb-3">
                       <div className="flex items-center gap-2 text-xs font-bold text-gray-600">
                         <Calendar size={14} className="text-gray-400" />
-                        <span>{dateString}</span>
+                        <span>{formatDeparture(ride.departureTime)}</span>
                       </div>
-                      <span className="text-[9px] font-black text-brand bg-brand/5 px-2 py-0.5 rounded-full uppercase tracking-wider">
-                        CONFIRMED
+                      <span
+                        className={`text-[9px] font-black px-2 py-0.5 rounded-full uppercase tracking-wider ${badgeClass}`}
+                      >
+                        {badge}
                       </span>
                     </div>
 
@@ -349,7 +445,7 @@ export default function DashboardPage() {
                           From
                         </p>
                         <p className="text-xs font-bold text-gray-800 truncate">
-                          {ride.origin?.address || ride.origin}
+                          {ride.origin?.address}
                         </p>
                       </div>
                       <div className="flex-1 min-w-0">
@@ -357,28 +453,37 @@ export default function DashboardPage() {
                           To
                         </p>
                         <p className="text-xs font-bold text-gray-800 truncate">
-                          {ride.destination?.address || ride.destination}
+                          {ride.destination?.address}
                         </p>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5">
-                      <div className="flex -space-x-2">
-                        {["J", "M"].map((p, i) => (
-                          <div
-                            key={i}
-                            className="w-7 h-7 rounded-full bg-red-100 text-brand font-bold border-2 border-white flex items-center justify-center text-[10px]"
-                          >
-                            {p}
-                          </div>
-                        ))}
-                        <div className="w-7 h-7 rounded-full bg-gray-200 border-2 border-white flex items-center justify-center text-[9px] font-black text-gray-500">
-                          +{ride.totalSeats - ride.availableSeats || 1}
-                        </div>
-                      </div>
-                      <span className="text-[10px] text-gray-400 font-bold uppercase tracking-wider ml-1">
-                        {ride.totalSeats - ride.availableSeats + 1 || 3} Passengers Total
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] text-gray-400 font-bold uppercase tracking-wider">
+                        {entry.role === "driver"
+                          ? `${booked} / ${ride.totalSeats} seats booked`
+                          : `Driver: ${ride.driverName || "—"}`}
+                        {" · "}${Number(ride.pricePerSeat).toFixed(2)}
                       </span>
+                      {isLiveRide && (
+                        <button
+                          onClick={() => handleCancel(entry)}
+                          disabled={busyId === ride._id}
+                          className="text-[10px] font-black uppercase tracking-wider text-gray-400 hover:text-brand disabled:opacity-50"
+                        >
+                          {entry.role === "driver" ? "Cancel ride" : "Cancel booking"}
+                        </button>
+                      )}
+                      {!isLiveRide &&
+                        entry.role === "passenger" &&
+                        ride.status === "completed" && (
+                          <button
+                            onClick={() => router.push(`/rating?rideId=${ride._id}`)}
+                            className="text-[10px] font-black uppercase tracking-wider text-brand hover:underline"
+                          >
+                            Rate driver
+                          </button>
+                        )}
                     </div>
                   </div>
                 );
@@ -390,12 +495,12 @@ export default function DashboardPage() {
 
       {/* Chat modal overlay */}
       <AnimatePresence>
-        {isChatOpen && (
+        {chatWith && (
           <>
             {/* Backdrop */}
             <div
               className="fixed inset-0 bg-black/40 z-50 transition-opacity"
-              onClick={() => setIsChatOpen(false)}
+              onClick={() => setChatWith(null)}
             />
             {/* Modal */}
             <motion.div
@@ -408,12 +513,12 @@ export default function DashboardPage() {
               <div className="flex items-center justify-between p-4 border-b border-gray-100">
                 <div className="flex items-center gap-2">
                   <div className="w-8 h-8 rounded-full bg-brand text-white font-bold flex items-center justify-center text-xs">
-                    M
+                    {chatWith[0]?.toUpperCase()}
                   </div>
-                  <span className="font-bold text-gray-800 text-sm">Marcus Chen</span>
+                  <span className="font-bold text-gray-800 text-sm">{chatWith}</span>
                 </div>
                 <button
-                  onClick={() => setIsChatOpen(false)}
+                  onClick={() => setChatWith(null)}
                   className="p-1 hover:bg-gray-50 rounded-full transition-colors"
                 >
                   <X className="w-5 h-5 text-gray-500" />
@@ -422,25 +527,27 @@ export default function DashboardPage() {
 
               {/* Chat messages */}
               <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-gray-50">
-                {chatMessages.map((msg, i) => {
-                  const isUser = i % 2 === 1; // simulation of conversation
-                  return (
+                {chatMessages.length === 0 && (
+                  <p className="text-center text-[11px] text-gray-400 font-semibold pt-6">
+                    Say hello! (Chat is a preview &mdash; messages aren&apos;t delivered or saved yet.)
+                  </p>
+                )}
+                {chatMessages.map((msg, i) => (
+                  <div
+                    key={i}
+                    className={`flex ${msg.mine ? "justify-end" : "justify-start"}`}
+                  >
                     <div
-                      key={i}
-                      className={`flex ${isUser ? "justify-end" : "justify-start"}`}
+                      className={`max-w-[70%] p-3 rounded-2xl text-xs font-medium leading-relaxed shadow-sm ${
+                        msg.mine
+                          ? "bg-brand text-white rounded-tr-none"
+                          : "bg-white text-gray-800 rounded-tl-none border border-gray-100"
+                      }`}
                     >
-                      <div
-                        className={`max-w-[70%] p-3 rounded-2xl text-xs font-medium leading-relaxed shadow-sm ${
-                          isUser
-                            ? "bg-brand text-white rounded-tr-none"
-                            : "bg-white text-gray-800 rounded-tl-none border border-gray-100"
-                        }`}
-                      >
-                        {msg}
-                      </div>
+                      {msg.text}
                     </div>
-                  );
-                })}
+                  </div>
+                ))}
               </div>
 
               {/* Input field */}

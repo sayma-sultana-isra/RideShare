@@ -5,19 +5,23 @@ import { User } from "@/lib/models/User";
 import { Booking } from "@/lib/models/Booking";
 import { requireAuth } from "@/lib/auth";
 import { z } from "zod";
+import mongoose from "mongoose";
+import { cancelAllBookingsForRide, completeBookingsForRide } from "@/lib/rideActions";
 
 const createRideSchema = z.object({
   origin: z.object({
-    address: z.string(),
-    latitude: z.number(),
-    longitude: z.number(),
+    address: z.string().trim().min(2).max(200),
+    latitude: z.number().min(-90).max(90),
+    longitude: z.number().min(-180).max(180),
   }),
   destination: z.object({
-    address: z.string(),
-    latitude: z.number(),
-    longitude: z.number(),
+    address: z.string().trim().min(2).max(200),
+    latitude: z.number().min(-90).max(90),
+    longitude: z.number().min(-180).max(180),
   }),
-  departureTime: z.string(),
+  departureTime: z.string().refine((v) => !Number.isNaN(new Date(v).getTime()), {
+    message: "Invalid departure time",
+  }),
   totalSeats: z.number().min(1).max(8),
   pricePerSeat: z.number().min(0),
   genderPolicy: z.enum(["any", "women_only", "same_gender_only"]),
@@ -36,7 +40,12 @@ const createRideSchema = z.object({
       luggage: z.boolean().optional(),
     })
     .optional(),
-  notes: z.string().optional(),
+  notes: z.string().max(500).optional(),
+});
+
+const updateRideStatusSchema = z.object({
+  rideId: z.string().min(1),
+  status: z.enum(["active", "completed", "cancelled"]),
 });
 
 // GET - Get ride details
@@ -45,6 +54,11 @@ export async function GET(
   context?: { params?: { rideId?: string } },
 ) {
   try {
+    const authUser = await requireAuth(request);
+    if (!authUser) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
     await connectDB();
 
     const rideId = context?.params?.rideId || request.nextUrl.searchParams.get("rideId");
@@ -56,15 +70,29 @@ export async function GET(
       );
     }
 
-    const ride = await Ride.findById(rideId)
-      .populate("driverId", "firstName lastName rating profileImage")
-      .populate("bookings");
+    if (!mongoose.isValidObjectId(rideId)) {
+      return NextResponse.json({ error: "Ride not found" }, { status: 404 });
+    }
+
+    const ride = await Ride.findById(rideId).populate(
+      "driverId",
+      "firstName lastName rating profileImage",
+    );
 
     if (!ride) {
       return NextResponse.json({ error: "Ride not found" }, { status: 404 });
     }
 
-    return NextResponse.json(ride, { status: 200 });
+    // Booking details (passenger ids, prices) are only for the driver / admin
+    const driverRef: any = ride.driverId;
+    const driverIdStr = (driverRef?._id || driverRef)?.toString();
+    const payload: any = ride.toObject();
+    if (driverIdStr !== authUser.userId && authUser.role !== "admin") {
+      delete payload.bookings;
+      delete payload.passengers;
+    }
+
+    return NextResponse.json(payload, { status: 200 });
   } catch (error) {
     console.error("Get ride error:", error);
     return NextResponse.json(
@@ -93,10 +121,19 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "User not found" }, { status: 404 });
     }
 
-    // Check if user is a driver (dynamically upgrade role if passenger)
-    if (driver.role !== "driver") {
+    // Dynamically upgrade a passenger to driver. Never touch admins
+    // (previously an admin posting a ride was silently demoted to driver).
+    if (driver.role === "passenger") {
       driver.role = "driver";
       await driver.save();
+    }
+
+    const departure = new Date(data.departureTime);
+    if (departure.getTime() < Date.now() - 5 * 60 * 1000) {
+      return NextResponse.json(
+        { error: "Departure time must be in the future" },
+        { status: 400 },
+      );
     }
 
     // Create ride
@@ -126,7 +163,7 @@ export async function POST(request: NextRequest) {
           longitude: data.destination.longitude,
         },
       },
-      departureTime: new Date(data.departureTime),
+      departureTime: departure,
       totalSeats: data.totalSeats,
       availableSeats: data.totalSeats,
       pricePerSeat: data.pricePerSeat,
@@ -171,33 +208,51 @@ export async function PUT(request: NextRequest) {
     }
 
     const body = await request.json();
-    const { rideId, status } = body;
-
-    if (!rideId || !status) {
-      return NextResponse.json(
-        { error: "Ride ID and status are required" },
-        { status: 400 }
-      );
-    }
+    const { rideId, status } = updateRideStatusSchema.parse(body);
 
     await connectDB();
 
-    const ride = await Ride.findOneAndUpdate(
-      { _id: rideId, driverId: authUser.userId },
-      { status },
-      { new: true }
-    );
-
-    if (!ride) {
+    if (!mongoose.isValidObjectId(rideId)) {
       return NextResponse.json({ error: "Ride not found or unauthorized" }, { status: 404 });
     }
 
-    return NextResponse.json({ message: "Ride status updated successfully", ride }, { status: 200 });
+    const existing = await Ride.findOne({ _id: rideId, driverId: authUser.userId });
+    if (!existing) {
+      return NextResponse.json({ error: "Ride not found or unauthorized" }, { status: 404 });
+    }
+
+    // Finished rides cannot be reopened
+    if (existing.status !== "active" && status !== existing.status) {
+      return NextResponse.json(
+        { error: `A ${existing.status} ride cannot be changed to ${status}` },
+        { status: 400 },
+      );
+    }
+
+    existing.status = status;
+    await existing.save();
+
+    if (status === "cancelled") {
+      await cancelAllBookingsForRide(rideId);
+    } else if (status === "completed") {
+      await completeBookingsForRide(rideId);
+    }
+
+    return NextResponse.json(
+      { message: "Ride status updated successfully", ride: existing },
+      { status: 200 },
+    );
   } catch (error) {
     console.error("Update ride error:", error);
+    if (error instanceof z.ZodError) {
+      return NextResponse.json(
+        { error: "Validation failed", details: error.errors },
+        { status: 400 },
+      );
+    }
     return NextResponse.json(
       { error: "Failed to update ride status" },
-      { status: 500 }
+      { status: 500 },
     );
   }
 }

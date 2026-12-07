@@ -3,6 +3,7 @@ import { connectDB } from "@/lib/db";
 import { User } from "@/lib/models/User";
 import { comparePasswords, generateToken } from "@/lib/auth";
 import { z } from "zod";
+import { serverErrorResponse } from "@/lib/apiError";
 
 const loginSchema = z.object({
   email: z.string().email(),
@@ -17,7 +18,7 @@ export async function POST(request: NextRequest) {
     await connectDB();
 
     // Find user by email
-    const user = await User.findOne({ email: data.email });
+    const user = await User.findOne({ email: data.email.trim().toLowerCase() });
     if (!user) {
       return NextResponse.json(
         { error: "Invalid email or password" },
@@ -34,6 +35,20 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         { error: "Invalid email or password" },
         { status: 401 },
+      );
+    }
+
+    // Block suspended / banned accounts
+    if (user.status === "banned") {
+      return NextResponse.json(
+        { error: "This account has been banned. Contact support." },
+        { status: 403 },
+      );
+    }
+    if (user.status === "suspended") {
+      return NextResponse.json(
+        { error: "This account is suspended. Contact support." },
+        { status: 403 },
       );
     }
 
@@ -75,6 +90,6 @@ export async function POST(request: NextRequest) {
         { status: 400 },
       );
     }
-    return NextResponse.json({ error: "Login failed" }, { status: 500 });
+    return serverErrorResponse(error, "Login failed");
   }
 }

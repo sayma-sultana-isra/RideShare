@@ -45,7 +45,9 @@ export default function RootLayout({
         </ToastProvider>
         <script
           dangerouslySetInnerHTML={{
-            __html: `
+            __html:
+              process.env.NODE_ENV === "production"
+                ? `
               if ('serviceWorker' in navigator) {
                 window.addEventListener('load', function() {
                   navigator.serviceWorker.register('/sw.js').then(
@@ -56,6 +58,15 @@ export default function RootLayout({
                       console.log('SW registration failed: ', err);
                     }
                   );
+                });
+              }
+            `
+                : `
+              // Dev mode: remove any stale service worker so old cached
+              // pages/scripts never hide your latest code changes.
+              if ('serviceWorker' in navigator) {
+                navigator.serviceWorker.getRegistrations().then(function(regs) {
+                  regs.forEach(function(r) { r.unregister(); });
                 });
               }
             `,

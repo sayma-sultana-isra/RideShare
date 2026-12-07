@@ -2,14 +2,12 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import Image from "next/image";
 import {
   Car,
   Camera,
   Pencil,
   Shield,
   Star,
-  Activity,
   Navigation,
   CheckCircle,
   Users,
@@ -52,10 +50,11 @@ export default function ProfilePage() {
   const [editField, setEditField] = useState<string | null>(null);
   const [editValue, setEditValue] = useState("");
 
-  const [universityEmail, setUniversityEmail] = useState("hero@university.edu");
-  const [majorAndYear, setMajorAndYear] = useState("Computer Science, 4th Year");
-  const [preferredMusic, setPreferredMusic] = useState("Lo-Fi / Synthwave");
-  const [bio, setBio] = useState("Eco-conscious commuter. Driving daily to campus libraries.");
+  const [stats, setStats] = useState({ ridesOffered: 0, ridesTaken: 0, reviewCount: 0 });
+  const [universityEmail, setUniversityEmail] = useState("");
+  const [majorAndYear, setMajorAndYear] = useState("");
+  const [preferredMusic, setPreferredMusic] = useState("");
+  const [bio, setBio] = useState("");
   const [isEditingBio, setIsEditingBio] = useState(false);
   const [newBio, setNewBio] = useState("");
 
@@ -69,13 +68,12 @@ export default function ProfilePage() {
       try {
         const data = await fetchClient("/api/profile");
         setProfile(data.user);
-        if (data.user?.preferences?.musicPreference) {
-          setPreferredMusic(data.user.preferences.musicPreference);
-        }
-        if (data.user?.universityEmail) {
-          setUniversityEmail(data.user.universityEmail);
-        }
-        setBio(data.user?.preferences?.bio || "Eco-conscious commuter. Driving daily to campus libraries.");
+        setStats(data.stats || { ridesOffered: 0, ridesTaken: 0, reviewCount: 0 });
+        setPreferredMusic(data.user?.preferences?.musicPreference || "");
+        setUniversityEmail(data.user?.universityEmail || "");
+        setMajorAndYear(data.user?.majorAndYear || "");
+        setBio(data.user?.bio || "");
+        if (data.user?.profileImage) setProfilePhoto(data.user.profileImage);
       } catch (err) {
         console.error("Failed to load profile", err);
       } finally {
@@ -99,26 +97,24 @@ export default function ProfilePage() {
   const handleSaveField = async (fieldName: string) => {
     try {
       let payload: any = {};
+      const value = editValue.trim();
       if (fieldName === "PREFERRED MUSIC") {
-        setPreferredMusic(editValue);
-        payload = {
-          preferences: {
-            musicPreference: editValue,
-          },
-        };
+        payload = { preferences: { musicPreference: value } };
       } else if (fieldName === "UNIVERSITY EMAIL") {
-        setUniversityEmail(editValue);
-        // Simulate email update if not supported in backend directly
+        payload = { universityEmail: value };
       } else if (fieldName === "MAJOR & YEAR") {
-        setMajorAndYear(editValue);
+        payload = { majorAndYear: value };
       }
 
-      if (Object.keys(payload).length > 0) {
-        await fetchClient("/api/profile", {
-          method: "PUT",
-          body: JSON.stringify(payload),
-        });
-      }
+      await fetchClient("/api/profile", {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+
+      // Only update the UI after the server accepted it
+      if (fieldName === "PREFERRED MUSIC") setPreferredMusic(value);
+      if (fieldName === "UNIVERSITY EMAIL") setUniversityEmail(value);
+      if (fieldName === "MAJOR & YEAR") setMajorAndYear(value);
 
       showToast(`${fieldName} updated successfully!`, "success");
       setEditField(null);
@@ -130,27 +126,54 @@ export default function ProfilePage() {
 
   const handleSaveBio = async () => {
     try {
-      setBio(newBio);
+      const value = newBio.trim();
+      await fetchClient("/api/profile", {
+        method: "PUT",
+        body: JSON.stringify({ bio: value }),
+      });
+      setBio(value);
       setIsEditingBio(false);
-      
-      // Update locally or via mock
       showToast("Bio updated successfully!", "success");
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
+      showToast(err.message || "Failed to update bio", "error");
     }
   };
 
+  // Resize to a small square-ish JPEG so we never store multi-MB images
   const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const base64String = reader.result as string;
-        setProfilePhoto(base64String);
-        showToast("Profile photo uploaded successfully!", "success");
-      };
-      reader.readAsDataURL(file);
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      showToast("Please choose an image file", "error");
+      return;
     }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new window.Image();
+      img.onload = async () => {
+        const MAX = 256;
+        const scale = Math.min(1, MAX / Math.max(img.width, img.height));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        canvas.getContext("2d")?.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.8);
+        try {
+          await fetchClient("/api/profile", {
+            method: "PUT",
+            body: JSON.stringify({ profileImage: dataUrl }),
+          });
+          setProfilePhoto(dataUrl);
+          showToast("Profile photo updated!", "success");
+        } catch (err: any) {
+          showToast(err.message || "Failed to upload photo", "error");
+        }
+      };
+      img.onerror = () => showToast("Could not read that image", "error");
+      img.src = reader.result as string;
+    };
+    reader.readAsDataURL(file);
   };
 
   if (loading || !profile) {
@@ -206,9 +229,11 @@ export default function ProfilePage() {
             <div className="space-y-1">
               <div className="flex items-center gap-2">
                 <h2 className="text-xl font-black text-gray-900 leading-tight">{name}</h2>
-                <span className="bg-red-50 text-brand px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider">
-                  Verified Student
-                </span>
+                {profile.verifiedStudentId && (
+                  <span className="bg-red-50 text-brand px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider">
+                    Verified Student
+                  </span>
+                )}
               </div>
 
               {/* Bio editable inline */}
@@ -242,7 +267,7 @@ export default function ProfilePage() {
                     }}
                     className="text-xs text-gray-500 leading-relaxed max-w-[280px] cursor-pointer hover:text-gray-700 transition-colors select-none italic"
                   >
-                    {bio}
+                    {bio || "Tap to add a short bio"}
                   </p>
                 )}
               </div>
@@ -250,10 +275,10 @@ export default function ProfilePage() {
               <div className="flex items-center gap-1.5 pt-2">
                 <div className="flex items-center text-amber-500 gap-0.5 text-xs font-black">
                   <Star className="fill-amber-500 w-3.5 h-3.5" />
-                  <span>★ {profile.rating?.toFixed(1) || "4.8"}</span>
+                  <span>{typeof profile.rating === "number" ? profile.rating.toFixed(1) : "–"}</span>
                 </div>
                 <span className="text-[10px] text-gray-400 font-bold uppercase tracking-wider">
-                  (124 Reviews)
+                  ({stats.reviewCount} {stats.reviewCount === 1 ? "Review" : "Reviews"})
                 </span>
               </div>
             </div>
@@ -281,10 +306,10 @@ export default function ProfilePage() {
             className="grid grid-cols-2 gap-3"
           >
             {[
-              { label: "RIDES GIVEN", val: "42", icon: <Car size={18} />, active: false },
-              { label: "KM SHARED", val: "1.2k", icon: <Navigation size={18} />, active: false },
-              { label: "CO2 SAVED", val: "150kg", icon: <Activity size={18} />, active: true },
-              { label: "CONNECTIONS", val: "88", icon: <Users size={18} />, active: false },
+              { label: "RIDES OFFERED", val: String(stats.ridesOffered), icon: <Car size={18} />, active: false },
+              { label: "RIDES TAKEN", val: String(stats.ridesTaken), icon: <Navigation size={18} />, active: false },
+              { label: "REVIEWS", val: String(stats.reviewCount), icon: <Users size={18} />, active: false },
+              { label: "RATING", val: typeof profile.rating === "number" ? profile.rating.toFixed(1) : "–", icon: <Star size={18} />, active: true },
             ].map((stat, idx) => (
               <motion.div
                 key={idx}
@@ -343,7 +368,7 @@ export default function ProfilePage() {
                   />
                 ) : (
                   <span className="text-xs font-bold text-gray-800 truncate block mt-0.5">
-                    {universityEmail}
+                    {universityEmail || "Not set"}
                   </span>
                 )}
               </div>
@@ -387,7 +412,7 @@ export default function ProfilePage() {
                   />
                 ) : (
                   <span className="text-xs font-bold text-gray-800 truncate block mt-0.5">
-                    {majorAndYear}
+                    {majorAndYear || "Not set"}
                   </span>
                 )}
               </div>
@@ -431,7 +456,7 @@ export default function ProfilePage() {
                   />
                 ) : (
                   <span className="text-xs font-bold text-gray-800 truncate block mt-0.5">
-                    {preferredMusic}
+                    {preferredMusic || "Not set"}
                   </span>
                 )}
               </div>
@@ -462,37 +487,29 @@ export default function ProfilePage() {
           </div>
         </section>
 
-        {/* Vehicle Details card */}
+        {/* Account details card */}
         <section className="px-4 pb-12">
-          <div className="rs-card p-5 bg-white space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-black uppercase tracking-wider text-gray-400">
-                Vehicle Details
-              </h3>
-              <span className="bg-red-50 text-brand px-2 py-0.5 rounded text-[8px] font-black uppercase tracking-wider">
-                Primary Car
-              </span>
-            </div>
-
-            <div className="flex gap-4 items-center">
-              <div className="w-16 h-16 bg-gray-100 rounded-xl relative overflow-hidden flex-shrink-0">
-                <Image
-                  src="/hero-bg.png"
-                  alt="Car preview"
-                  fill
-                  style={{ objectFit: "cover" }}
-                />
+          <div className="rs-card p-5 bg-white space-y-3">
+            <h3 className="text-xs font-black uppercase tracking-wider text-gray-400">
+              Account
+            </h3>
+            {[
+              ["Email", profile.email],
+              ["Phone", profile.phone],
+              ["Student ID", profile.studentId || "Not set"],
+              ["Role", profile.role],
+              ["Email verified", profile.verifiedEmail ? "Yes" : "No"],
+              ["Student ID verified", profile.verifiedStudentId ? "Yes" : "No"],
+            ].map(([label, value]) => (
+              <div key={label} className="flex justify-between items-center py-1 border-b border-gray-50 last:border-0">
+                <span className="text-[9px] font-black text-gray-400 uppercase tracking-widest">
+                  {label}
+                </span>
+                <span className="text-xs font-bold text-gray-800 truncate max-w-[200px]">
+                  {value}
+                </span>
               </div>
-              <div className="flex-1">
-                <h4 className="text-sm font-black text-gray-800">Tesla Model 3</h4>
-                <p className="text-[10px] text-gray-400 font-bold uppercase tracking-wider">
-                  Midnight Silver • 2022
-                </p>
-                <div className="inline-block bg-gray-100 border border-gray-200 text-gray-700 text-[9px] font-black px-2 py-0.5 rounded mt-2 uppercase tracking-widest">
-                  VELOCITY-24
-                </div>
-              </div>
-            </div>
+            ))}
           </div>
         </section>
       </div>

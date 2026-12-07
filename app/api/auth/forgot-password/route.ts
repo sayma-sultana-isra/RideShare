@@ -4,7 +4,7 @@ import { User } from "@/lib/models/User";
 import { z } from "zod";
 
 const forgotPasswordSchema = z.object({
-  email: z.string().email(),
+  email: z.string().trim().toLowerCase().email(),
 });
 
 export async function POST(request: NextRequest) {

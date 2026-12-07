@@ -1,17 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
 import { connectDB } from "@/lib/db";
 import { Booking } from "@/lib/models/Booking";
-import { Ride } from "@/lib/models/Ride";
 import { User } from "@/lib/models/User";
 import { requireAuth } from "@/lib/auth";
 import { z } from "zod";
+import mongoose from "mongoose";
+import { cancelBookingAndRefund } from "@/lib/rideActions";
 
 const updateBookingSchema = z.object({
-  status: z.enum(["confirmed", "pending", "completed", "cancelled"]).optional(),
+  status: z.enum(["completed", "cancelled"]).optional(),
   paymentStatus: z
     .enum(["pending", "completed", "failed", "refunded"])
     .optional(),
-  cancellationReason: z.string().optional(),
+  cancellationReason: z.string().max(300).optional(),
 });
 
 // GET - Get booking details
@@ -34,12 +35,17 @@ export async function GET(
       const bookings = await Booking.find({
         $or: [{ passengerId: authUser.userId }, { driverId: authUser.userId }],
       })
+        .limit(200)
         .populate("rideId")
         .populate("passengerId", "firstName lastName profileImage")
         .populate("driverId", "firstName lastName profileImage")
         .sort({ createdAt: -1 });
 
       return NextResponse.json({ bookings }, { status: 200 });
+    }
+
+    if (!mongoose.isValidObjectId(bookingId)) {
+      return NextResponse.json({ error: "Booking not found" }, { status: 404 });
     }
 
     const booking = await Booking.findById(bookingId)
@@ -51,11 +57,12 @@ export async function GET(
       return NextResponse.json({ error: "Booking not found" }, { status: 404 });
     }
 
-    // Check authorization
-    if (
-      booking.passengerId.toString() !== authUser.userId &&
-      booking.driverId.toString() !== authUser.userId
-    ) {
+    // passengerId / driverId are populated documents here, so compare _id
+    const passengerRef: any = booking.passengerId;
+    const driverRef: any = booking.driverId;
+    const passengerIdStr = (passengerRef?._id || passengerRef)?.toString();
+    const driverIdStr = (driverRef?._id || driverRef)?.toString();
+    if (passengerIdStr !== authUser.userId && driverIdStr !== authUser.userId) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 403 });
     }
 
@@ -90,38 +97,48 @@ export async function PUT(
       return NextResponse.json({ error: "Booking ID is required" }, { status: 400 });
     }
 
+    if (!mongoose.isValidObjectId(bookingId)) {
+      return NextResponse.json({ error: "Booking not found" }, { status: 404 });
+    }
+
     const booking = await Booking.findById(bookingId);
     if (!booking) {
       return NextResponse.json({ error: "Booking not found" }, { status: 404 });
     }
 
-    // Check authorization - only driver or passenger can update
-    if (
-      booking.passengerId.toString() !== authUser.userId &&
-      booking.driverId.toString() !== authUser.userId
-    ) {
+    const isPassenger = booking.passengerId.toString() === authUser.userId;
+    const isDriver = booking.driverId.toString() === authUser.userId;
+    if (!isPassenger && !isDriver) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 403 });
     }
 
-    // Update booking
+    if (data.paymentStatus && !isDriver) {
+      return NextResponse.json(
+        { error: "Only the driver can change the payment status" },
+        { status: 403 },
+      );
+    }
+
     if (data.status) {
-      booking.status = data.status;
+      if (booking.status === "cancelled" || booking.status === "completed") {
+        return NextResponse.json(
+          { error: `This booking is already ${booking.status}` },
+          { status: 400 },
+        );
+      }
+
       if (data.status === "completed") {
+        if (!isDriver) {
+          return NextResponse.json(
+            { error: "Only the driver can mark a booking as completed" },
+            { status: 403 },
+          );
+        }
+        booking.status = "completed";
         booking.completedAt = new Date();
       } else if (data.status === "cancelled") {
-        booking.cancelledAt = new Date();
-        booking.cancellationReason = data.cancellationReason;
-
-        // Refund seats to ride
-        const ride = await Ride.findById(booking.rideId);
-        if (ride) {
-          ride.availableSeats += booking.passengerCount;
-          // Remove passenger from ride
-          ride.passengers = ride.passengers.filter(
-            (p: any) => p.toString() !== booking.passengerId.toString(),
-          );
-          await ride.save();
-        }
+        // Refunds the seats exactly once
+        await cancelBookingAndRefund(booking, data.cancellationReason);
       }
     }
 
@@ -171,12 +188,15 @@ export async function DELETE(
       return NextResponse.json({ error: "Booking ID is required" }, { status: 400 });
     }
 
+    if (!mongoose.isValidObjectId(bookingId)) {
+      return NextResponse.json({ error: "Booking not found" }, { status: 404 });
+    }
+
     const booking = await Booking.findById(bookingId);
     if (!booking) {
       return NextResponse.json({ error: "Booking not found" }, { status: 404 });
     }
 
-    // Check authorization
     if (
       booking.passengerId.toString() !== authUser.userId &&
       booking.driverId.toString() !== authUser.userId
@@ -184,21 +204,15 @@ export async function DELETE(
       return NextResponse.json({ error: "Unauthorized" }, { status: 403 });
     }
 
-    // Cancel booking
-    booking.status = "cancelled";
-    booking.cancelledAt = new Date();
-    booking.paymentStatus = "refunded";
-    await booking.save();
-
-    // Refund seats to ride
-    const ride = await Ride.findById(booking.rideId);
-    if (ride) {
-      ride.availableSeats += booking.passengerCount;
-      ride.passengers = ride.passengers.filter(
-        (p: any) => p.toString() !== booking.passengerId.toString(),
+    if (booking.status === "completed") {
+      return NextResponse.json(
+        { error: "A completed booking cannot be cancelled" },
+        { status: 400 },
       );
-      await ride.save();
     }
+
+    // No-op (no double refund) if it was already cancelled
+    await cancelBookingAndRefund(booking);
 
     return NextResponse.json(
       {
